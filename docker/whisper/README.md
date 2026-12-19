@@ -39,7 +39,7 @@ A run that never gets louder than the meter's floor is not sent, because Whisper
 
    Run this from any terminal on the host while the container is up. In Windows PowerShell type `curl.exe`, not `curl`, which is an alias for a different command there. The download is about 3 GB, and the call returns when it finishes (`Model '…' downloaded`, or `already exists`). `curl http://localhost:8000/v1/models` lists what is installed. If you have [uv](https://docs.astral.sh/uv/), `uvx speaches-cli model download <id>` does the same thing.
 
-3. **Point LearnHarness at it**: under **Settings → Providers → Dictation**, set **Whisper (local)** to `http://localhost:8000` and switch **Engine** to **Whisper (local)**. In dev you can set `WHISPER_URL=http://localhost:8000` in `.env.local` instead.
+3. **Point LearnHarness at it**: under **Settings → Providers → Dictation**, switch **Engine** to **Whisper (local)**, then set the **Whisper (local)** row below it to `http://localhost:8000`. In dev you can set `WHISPER_URL=http://localhost:8000` in `.env.local` instead.
 
 4. **Check it**:
 

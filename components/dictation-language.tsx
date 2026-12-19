@@ -1,57 +1,43 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import {
-	DICTATION_ENGINES, DICTATION_ENGINE_INFO, DICTATION_LANGUAGES, isDictationEngine,
-	type DictationLanguage,
-} from "@/src/core";
+import { BATCH_DICTATION_LANGUAGES, DICTATION_LANGUAGES, batchDictationLanguageHint, type DictationLanguage } from "@/src/core";
 import { MenuShell } from "@/components/menu-shell";
 import { useInteractionLayers } from "@/components/interaction-layers";
 import { Hint } from "@/components/ui/hint";
-import { SettingsMenuTrigger, SettingsRow, ThinSelect } from "@/components/settings/controls";
+import { SettingsMenuTrigger, SettingsRow } from "@/components/settings/controls";
 import { SearchMenuList } from "@/components/settings/search-menu-list";
 import { useDictationActive } from "@/components/dictation-state";
 import { useDictationLanguage } from "@/components/dictation-preference";
 
 type LanguagePreference = ReturnType<typeof useDictationLanguage>;
 
-/** Which speech-to-text engine dictation uses: Deepgram (cloud, the
- *  default) or a self-hosted Whisper server. Shares the language store —
- *  every write carries both fields (the section is replace-whole). */
-export function DictationEngineSetting() {
-	const { language, engine, saving, saveEngine, load } = useDictationLanguage();
-	const active = useDictationActive();
-	useEffect(() => { if (language === undefined) void load().catch(() => {}); }, [language, load]);
-	return <SettingsRow label="Engine" testid="row-dictation-engine" dimmed={active}>
-		<ThinSelect
-			value={engine}
-			ariaLabel="Dictation engine"
-			testid="dictation-engine"
-			disabled={active || saving || language === undefined}
-			onChange={(next) => { if (isDictationEngine(next)) void saveEngine(next); }}
-		>
-			{DICTATION_ENGINES.map((id) => <option key={id} value={id}>{DICTATION_ENGINE_INFO[id].label}</option>)}
-		</ThinSelect>
-	</SettingsRow>;
-}
-
 export function DictationLanguageSetting() {
 	const preference = useDictationLanguage();
 	const active = useDictationActive();
-	return <SettingsRow label="Language" testid="row-dictation-language" dimmed={active}>
-		<DictationLanguagePicker preference={preference} disabled={active} />
+	const engine = preference.section?.engine;
+	const batch = engine === "openai" || engine === "groq" || engine === "custom" || engine === "whisper";
+	return <SettingsRow label={batch ? "Language hint" : "Dictation language"} testid="row-dictation-language" dimmed={active}
+		hint={batch ? engine === "custom" ? "Base language only; support depends on your server." : "Base language only; no regional or script selection." : undefined}>
+		<DictationLanguagePicker preference={preference} disabled={active} batch={batch} />
 	</SettingsRow>;
 }
 
-function DictationLanguagePicker({ preference, disabled }: {
+function DictationLanguagePicker({ preference, disabled, batch }: {
 	preference: LanguagePreference;
 	disabled: boolean;
+	batch: boolean;
 }) {
 	const { language, saving, error, load, save } = preference;
 	const [open, setOpen] = useState(false);
 	const triggerRef = useRef<HTMLButtonElement>(null);
 	const interactions = useInteractionLayers();
-	const label = DICTATION_LANGUAGES.find((item) => item.code === language)?.label ?? "—";
+	const options = batch ? BATCH_DICTATION_LANGUAGES : DICTATION_LANGUAGES;
+	// Display what this engine receives, not an unsupported locale alias.
+	// The original saved preference survives unless the learner picks a value.
+	const selected = batch && language !== undefined ? batchDictationLanguageHint(language) ?? "multi" : language;
+	const label = options.find((item) => item.code === selected)?.label ?? "—";
+	const controlLabel = batch ? "Dictation language hint" : "Dictation language";
 
 	useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
 	useEffect(() => {
@@ -75,12 +61,12 @@ function DictationLanguagePicker({ preference, disabled }: {
 	};
 
 	return <>
-		<Hint label={error ?? `Dictation language: ${label}`} side="top">
+		<Hint label={error ?? `${controlLabel}: ${label}`} side="top">
 			<SettingsMenuTrigger
 				ref={triggerRef}
 				value={label}
 				data-testid="dictation-language"
-				aria-label={`Dictation language: ${label}`}
+				aria-label={`${controlLabel}: ${label}`}
 				aria-expanded={open && !disabled}
 				disabled={disabled || saving}
 				onClick={() => {
@@ -107,10 +93,10 @@ function DictationLanguagePicker({ preference, disabled }: {
 			}}>
 				{error && <div role="alert" className="mb-1.5 text-destructive">{error}</div>}
 				<SearchMenuList
-					items={DICTATION_LANGUAGES}
+					items={options}
 					itemKey={(item) => item.code}
 					searchTerms={(item) => [item.code, item.label]}
-					isSelected={(item) => item.code === language}
+					isSelected={(item) => item.code === selected}
 					onPick={(item) => { void pick(item.code); }}
 					disabled={saving || language === undefined}
 					searchTestid="dictation-language-search"

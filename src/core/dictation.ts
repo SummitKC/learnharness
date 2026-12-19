@@ -1,3 +1,30 @@
+export const DICTATION_ENGINES = [
+	{ id: "deepgram", label: "Deepgram", keyId: "DEEPGRAM_API_KEY" },
+	{ id: "parakeet", label: "Parakeet (on-device)" },
+	{ id: "whisper", label: "Whisper (local)", keyId: "WHISPER_URL" },
+	{ id: "custom", label: "Custom transcription server" },
+	{ id: "openai", label: "OpenAI", keyId: "OPENAI_API_KEY" },
+	{ id: "groq", label: "Groq", keyId: "GROQ_API_KEY" },
+] as const;
+export type DictationEngineId = (typeof DICTATION_ENGINES)[number]["id"];
+export function isDictationEngineId(value: unknown): value is DictationEngineId {
+	return DICTATION_ENGINES.some(engine => engine.id === value);
+}
+export const GROQ_DICTATION_MODELS = ["whisper-large-v3-turbo", "whisper-large-v3"] as const;
+export type GroqDictationModel = (typeof GROQ_DICTATION_MODELS)[number];
+export function isGroqDictationModel(value: unknown): value is GroqDictationModel {
+	return GROQ_DICTATION_MODELS.some(model => model === value);
+}
+export const DICTATION_SAMPLE_RATE = 16000;
+/** Batch engines buffer at most ten minutes of mono s16le audio. */
+export const DICTATION_MAX_PCM_BYTES = 10 * 60 * DICTATION_SAMPLE_RATE * 2;
+
+/** Preserve configured legacy Deepgram setups without picking a cloud
+ * engine for a new learner. Other API keys never select dictation. */
+export function selectedDictationEngine(engine: DictationEngineId | undefined, deepgramKeyPresent: boolean): DictationEngineId | null {
+	return engine ?? (deepgramKeyPresent ? "deepgram" : null);
+}
+
 /** Nova-3 monolingual language codes, including documented locale aliases.
  * Source: https://developers.deepgram.com/docs/models-languages-overview
  * Multilingual is a separate mode; its supported language set differs.
@@ -77,6 +104,28 @@ export const DICTATION_LANGUAGES: readonly { code: DictationLanguage; label: str
 	).sort((a, b) => a.label.localeCompare(b.label, "en")),
 ];
 
+/** Batch HTTP engines send a single ISO 639-1 hint, or omit the hint for
+ * automatic detection. Regional language/script choices are Deepgram-only;
+ * these are generic hints, not a guarantee of every model's capabilities.
+ * https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create
+ * https://console.groq.com/docs/api-reference
+ *
+ * Keep the persisted language vocabulary unchanged: choosing another engine
+ * must not rewrite a saved Deepgram locale. The picker and HTTP request
+ * instead use the same projection into the effective hint. */
+export function batchDictationLanguageHint(language: DictationLanguage): DictationLanguage | undefined {
+	if (language === "multi") return undefined;
+	// Every saved locale alias has its base language in the shared catalog.
+	return language.split("-")[0] as DictationLanguage;
+}
+
+export const BATCH_DICTATION_LANGUAGES: typeof DICTATION_LANGUAGES = [
+	{ code: "multi", label: "Automatic (detect language)" },
+	...DICTATION_LANGUAGES.filter(({ code }) => code !== "multi" && code === batchDictationLanguageHint(code))
+		.map((item) => item.code === "zh" ? { ...item, label: "Chinese" } : item)
+		.sort((a, b) => a.label.localeCompare(b.label, "en")),
+];
+
 export function isDictationLanguage(value: unknown): value is DictationLanguage {
 	return DICTATION_LANGUAGES.some(({ code }) => code === value);
 }
@@ -89,36 +138,11 @@ export function deepgramListenUrl(language: DictationLanguage): string {
 		`&language=${encodeURIComponent(language)}`;
 }
 
-/* ── Engines (local-Whisper wave) ─────────────────────────────────────────
- * Deepgram stays the default streaming engine. Whisper is a self-hosted
- * alternative: any OpenAI-compatible /v1/audio/transcriptions server (the
- * docs ship a speaches compose file — docker/whisper/compose.yaml),
+/* ── Local Whisper (fork addition) ────────────────────────────────────────
+ * A self-hosted engine: any OpenAI-compatible /v1/audio/transcriptions server
+ * (the docs ship a speaches compose file — docker/whisper/compose.yaml),
  * configured by its base URL (WHISPER_URL), the same seam as SEARXNG_URL.
- *
- * Whisper runs in BATCH mode: dictation's transcript is already deferred
- * until the run ends (owner round 2, see components/dictation.tsx), so the
- * capture is buffered locally and transcribed once, on stop. */
-export const DICTATION_ENGINES = ["deepgram", "whisper"] as const;
-export type DictationEngine = (typeof DICTATION_ENGINES)[number];
-
-export function isDictationEngine(value: unknown): value is DictationEngine {
-	return (DICTATION_ENGINES as readonly unknown[]).includes(value);
-}
-
-/** Display label + the auth-store var that configures each engine. */
-export const DICTATION_ENGINE_INFO: Readonly<Record<DictationEngine, { label: string; envVar: string }>> = {
-	deepgram: { label: "Deepgram", envVar: "DEEPGRAM_API_KEY" },
-	whisper: { label: "Whisper (local)", envVar: "WHISPER_URL" },
-};
-
-/** Whisper takes bare ISO-639-1 codes; "multi" means auto-detect (omit). */
-export function whisperLanguage(language: DictationLanguage): string | undefined {
-	if (language === "multi") return undefined;
-	return language.split("-")[0]!.toLowerCase();
-}
-
-/** The worklet's capture rate (pcm-capture.js / the shared AudioContext). */
-export const DICTATION_SAMPLE_RATE = 16000;
+ * The run is buffered in the browser and sent once, as a WAV, on stop. */
 
 /** Wrap linear16 mono frames in a canonical 44-byte RIFF/WAVE header.
  *  Frames may be raw buffers or typed-array views — the worklet posts

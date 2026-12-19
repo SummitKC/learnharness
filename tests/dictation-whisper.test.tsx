@@ -1,6 +1,6 @@
 /**
  * Local-Whisper dictation: the engine preference, the pure helpers (WAV
- * framing, language mapping), the /api/stt/transcribe proxy, and the batch
+ * framing), the /api/stt/transcribe proxy, and the batch
  * run in useDictation (record → stop → one POST → deferred flush).
  */
 import React, { act } from "react";
@@ -17,7 +17,7 @@ process.env.LH_AUTH_FILE = path.join(TMP, "auth.json");
 process.env.LH_DATA_DIR = TMP;
 after(() => { fs.rmSync(TMP, { recursive: true, force: true }); });
 
-const { encodeWav, whisperLanguage, isDictationEngine } = await import("../src/core/dictation.ts");
+const { encodeWav, isDictationEngineId } = await import("../src/core/dictation.ts");
 const { sanitizeUserSettings } = await import("../src/core/settings.ts");
 const { resolveSettings } = await import("../src/core/settings-resolution.ts");
 const { parseDictationSettingsBody } = await import("../src/server/settings-body.ts");
@@ -30,7 +30,7 @@ describe("engine preference", () => {
 		const record = sanitizeUserSettings({ version: 1, dictation: { language: "xx", engine: "whisper" } });
 		assert.deepEqual(record?.dictation, { engine: "whisper" }, "a bad language never drops a good engine");
 		assert.deepEqual(sanitizeUserSettings({ version: 1, dictation: { engine: "nope" } })?.dictation, {});
-		assert.ok(isDictationEngine("whisper") && !isDictationEngine("openai"));
+		assert.ok(isDictationEngineId("whisper") && !isDictationEngineId("nope"));
 	});
 
 	it("the section parser validates the engine", () => {
@@ -50,23 +50,16 @@ describe("engine preference", () => {
 			}
 			return Response.json({ settings: { version: 1, dictation: { language: "pl" } } });
 		});
-		assert.deepEqual(await (store.load(), store.getConfig()), { language: "pl", engine: "deepgram" });
-		assert.equal(await store.saveEngine("whisper"), true);
+		await store.load();
+		assert.equal(await store.savePatch({ engine: "whisper" }), true);
 		assert.equal(await store.save("fr"), true);
-		assert.deepEqual(bodies, [{ language: "pl", engine: "whisper" }, { language: "fr", engine: "whisper" }]);
-		assert.deepEqual(await store.getConfig(), { language: "fr", engine: "whisper" });
+		assert.deepEqual(bodies.map(body => ({ ...body as object })), [{ engine: "whisper", language: "pl" }, { engine: "whisper", language: "fr" }]);
+		const { language, engine } = await store.getConfig();
+		assert.deepEqual({ language, engine }, { language: "fr", engine: "whisper" });
 	});
 });
 
 describe("pure helpers", () => {
-	it("maps app languages to Whisper's ISO-639-1 codes; multilingual auto-detects", () => {
-		assert.equal(whisperLanguage("multi"), undefined);
-		assert.equal(whisperLanguage("en-GB"), "en");
-		assert.equal(whisperLanguage("zh-Hant"), "zh");
-		assert.equal(whisperLanguage("es-419"), "es");
-		assert.equal(whisperLanguage("sv"), "sv");
-	});
-
 	it("encodeWav writes a canonical 16kHz mono linear16 header + the frames in order", () => {
 		const a = new Int16Array([1, 2]).buffer;
 		const b = new Int16Array([3]).buffer;
@@ -189,7 +182,10 @@ class AudioGraph {
 }
 class Worklet {
 	static last: Worklet | null = null;
-	port: { onmessage?: (e: { data: unknown }) => void } = {};
+	port = {
+		onmessage: (_event: { data: unknown }) => {},
+		postMessage: (message: { type: string }) => { if (message.type === "flush") this.port.onmessage({ data: { type: "flushed" } }); },
+	};
 	constructor() { Worklet.last = this; }
 	connect() {}
 	disconnect() {}
@@ -199,7 +195,7 @@ let restore: (() => void) | undefined;
 let dispose: (() => Promise<void>) | undefined;
 afterEach(async () => { await dispose?.(); restore?.(); dispose = undefined; restore = undefined; });
 
-async function whisperFixture(opts: { preflight?: number; transcript?: Response } = {}) {
+async function whisperFixture(opts: { preflight?: number; transcript?: Response; language?: "multi" | "en-GB" } = {}) {
 	const dom = parseHTML("<html><body><div id='root'></div></body></html>");
 	const state = { posts: [] as { url: string; body: ArrayBuffer }[], appends: [] as string[], stops: 0 };
 	const previous = new Map<string, PropertyDescriptor | undefined>();
@@ -209,7 +205,7 @@ async function whisperFixture(opts: { preflight?: number; transcript?: Response 
 		WebSocket: Socket, AudioContext: AudioGraph, AudioWorkletNode: Worklet,
 		IS_REACT_ACT_ENVIRONMENT: true,
 		fetch: async (url: string, init?: RequestInit) => {
-			if (url === "/api/settings") return Response.json({ settings: { version: 1, dictation: { language: "pl", engine: "whisper" } } });
+			if (url === "/api/settings") return Response.json({ settings: { version: 1, dictation: { language: opts.language ?? "pl", engine: "whisper" } }, dictationEngine: "whisper" });
 			if (url === "/api/stt/token") return Response.json({ message: "keyless" }, { status: 503 });
 			if (url === "/api/stt/transcribe" && !init?.method) {
 				const status = opts.preflight ?? 200;
@@ -248,8 +244,8 @@ async function whisperFixture(opts: { preflight?: number; transcript?: Response 
 	const feed = async (rms: number, frames: number) => {
 		await act(async () => {
 			const port = Worklet.last!.port;
-			port.onmessage!({ data: { type: "level", rms } });
-			for (let i = 0; i < frames; i++) port.onmessage!({ data: { type: "audio", buffer: new Int16Array(2048).fill(i + 1).buffer } });
+			port.onmessage({ data: { type: "level", rms } });
+			for (let i = 0; i < frames; i++) port.onmessage({ data: { type: "audio", buffer: new Int16Array(2048).fill(Math.round(rms * 0x8000)) } });
 		});
 	};
 	return { state, get dictation() { return latest; }, feed };
@@ -283,11 +279,12 @@ test("whisper: a silent run is never sent (Whisper invents text on silence)", as
 });
 
 test("whisper: an unconfigured server fails at START with the keyless line", async () => {
-	const { DICTATION_WHISPER_UNSET } = await import("../components/dictation.tsx");
+	const { DICTATION_WHISPER_UNSET } = await import("../components/dictation-engines.ts");
 	const f = await whisperFixture({ preflight: 503 });
 	await act(async () => { f.dictation.toggle(); });
 	assert.equal(f.dictation.phase, "idle");
 	assert.equal(f.dictation.error, DICTATION_WHISPER_UNSET);
+	assert.equal(f.dictation.setupRow, "dictation", "the next click opens the Dictation settings");
 });
 
 test("whisper: a failed transcription surfaces the route's message", async () => {
@@ -298,4 +295,28 @@ test("whisper: a failed transcription surfaces the route's message", async () =>
 	assert.equal(f.dictation.error, "Whisper transcription failed (500): boom");
 	assert.deepEqual(f.state.appends, []);
 	assert.equal(f.dictation.phase, "idle");
+});
+
+test("whisper: an unreachable server fails at START with the route's message", async () => {
+	const f = await whisperFixture({ preflight: 502 });
+	await act(async () => { f.dictation.toggle(); });
+	assert.equal(f.dictation.phase, "idle");
+	assert.equal(f.dictation.error, "down");
+	assert.equal(f.dictation.setupRow, null);
+});
+
+for (const [language, url] of [["multi", "/api/stt/transcribe"], ["en-GB", "/api/stt/transcribe?language=en"]] as const) {
+	test(`whisper: ${language} sends the base language, or none for auto-detect`, async () => {
+		const f = await whisperFixture({ language });
+		await act(async () => { f.dictation.toggle(); });
+		await f.feed(0.2, 1);
+		await act(async () => { f.dictation.toggle(); });
+		assert.equal(f.state.posts[0]!.url, url);
+	});
+}
+
+test("whisper: the shared batch route refuses it rather than treating it as another provider", async () => {
+	const { batchTranscriptionPost } = await import("../src/server/batch-stt.ts");
+	const response = await batchTranscriptionPost(new Request("http://localhost/api/stt/transcribe/whisper", { method: "POST" }), "whisper");
+	assert.equal(response.status, 404);
 });
