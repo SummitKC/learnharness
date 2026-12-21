@@ -9,7 +9,7 @@ import test from "node:test";
 
 import type { AssistantMessage, Message, SystemMessage, Tool, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 
-import { toClaudeInput, toStreamJsonLine } from "../src/agent/claude-code/transcript.ts";
+import { toClaudeInput, toStreamJsonLine, type ClaudeInput } from "../src/agent/claude-code/transcript.ts";
 
 const READ_TOOL: Tool = { name: "read", description: "Read a file", parameters: { type: "object", properties: {} } };
 const WRITE_TOOL: Tool = { name: "write", description: "Write a file", parameters: { type: "object", properties: {} } };
@@ -45,6 +45,11 @@ function assistant(content: AssistantMessage["content"]): AssistantMessage {
 
 function toolResult(toolName: string, content: ToolResultMessage["content"], isError = false, toolCallId = `${toolName}-1`): ToolResultMessage {
 	return { role: "toolResult", toolCallId, toolName, content, isError, timestamp: 0 };
+}
+
+/** The whole replay as the model reads it, without regard to where text blocks are closed. */
+function getReplayText(input: ClaudeInput): string {
+	return input.userContent.map((block) => (block.type === "text" ? block.text : "")).join("");
 }
 
 test("system prompt joins all system content, then the live sections", () => {
@@ -95,7 +100,13 @@ test("history renders user, assistant text, tool call name+JSON args and tool re
 		"[assistant]\nIt has a heading.",
 		"[user]\nsummarise it",
 	].join("\n\n");
-	assert.deepEqual(toClaudeInput(messages).userContent, [{ type: "text", text: expected }]);
+	const input = toClaudeInput(messages);
+	assert.equal(getReplayText(input), expected);
+	assert.deepEqual(input.userContent, [
+		{ type: "text", text: "[user]\nopen notes.md" },
+		{ type: "text", text: '\n\n[assistant]\nReading it.\n\n[tool call mcp__learnharness__read] {"path":"notes.md"}\n\n[tool result mcp__learnharness__read]\n# Notes' },
+		{ type: "text", text: "\n\n[assistant]\nIt has a heading.\n\n[user]\nsummarise it" },
+	]);
 });
 
 test("error tool results are marked as errors in the replay", () => {
@@ -112,7 +123,7 @@ test("error tool results are marked as errors in the replay", () => {
 		"[tool result mcp__learnharness__read error]\nENOENT",
 		"[user]\nwhy?",
 	].join("\n\n");
-	assert.deepEqual(toClaudeInput(messages).userContent, [{ type: "text", text: expected }]);
+	assert.equal(getReplayText(toClaudeInput(messages)), expected);
 });
 
 test("images in user and tool-result content become base64 image blocks", () => {
@@ -143,7 +154,36 @@ test("transcript ending on a tool result renders as history with no trailing use
 		toolResult("read", [{ type: "text", text: "# Notes" }]),
 	];
 	const expected = ["[user]\nopen notes.md", '[tool call mcp__learnharness__read] {"path":"notes.md"}', "[tool result mcp__learnharness__read]\n# Notes"].join("\n\n");
-	assert.deepEqual(toClaudeInput(messages).userContent, [{ type: "text", text: expected }]);
+	assert.equal(getReplayText(toClaudeInput(messages)), expected);
+});
+
+test("each replay is an exact block prefix of every later replay", () => {
+	const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+	const messages: Message[] = [
+		system({ content: "p", toolsAdded: [READ_TOOL, SCREENSHOT_TOOL] }),
+		user("teach me TLS"),
+		assistant([
+			{ type: "text", text: "Reading." },
+			{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "a" } },
+			{ type: "toolCall", id: "screenshot-1", name: "screenshot", arguments: {} },
+		]),
+		toolResult("read", [{ type: "text", text: "A" }]),
+		toolResult("screenshot", [image]),
+		assistant([{ type: "text", text: "Here is the idea." }]),
+		user([{ type: "text", text: "what about this?" }, image]),
+		user("and this?"),
+		assistant([{ type: "text", text: "Good question." }]),
+		user("next"),
+	];
+	// The ends a request can have: after the last tool result of a batch, or after a user message.
+	// A lone first message is sent unlabelled, so it is not part of the sequence.
+	const replays = [5, 7, 8, 10].map((end) => toClaudeInput(messages.slice(0, end)).userContent);
+	for (const [index, replay] of replays.entries()) {
+		for (const later of replays.slice(index + 1)) {
+			assert.ok(later.length > replay.length);
+			assert.deepEqual(later.slice(0, replay.length), replay);
+		}
+	}
 });
 
 test("a same-name call from a different provider and its result retain their original labels", () => {
@@ -163,7 +203,7 @@ test("a same-name call from a different provider and its result retain their ori
 		"[tool result mcp__learnharness__read]\nB",
 	].join("\n\n");
 	const canonical = JSON.stringify(messages);
-	assert.deepEqual(toClaudeInput(messages).userContent, [{ type: "text", text: expected }]);
+	assert.equal(getReplayText(toClaudeInput(messages)), expected);
 	assert.equal(JSON.stringify(messages), canonical);
 });
 
@@ -187,7 +227,7 @@ test("a replay result gets an MCP label only for a preceding call with the same 
 		"[tool result read]\nNo call",
 		"[tool result mcp__learnharness__read]\nMatch",
 	].join("\n\n");
-	assert.deepEqual(toClaudeInput(messages).userContent, [{ type: "text", text: expected }]);
+	assert.equal(getReplayText(toClaudeInput(messages)), expected);
 });
 
 test("unknown, already-namespaced and colliding tool labels stay as recorded", () => {
@@ -248,7 +288,7 @@ test("a previously declared tool no longer exposed by the new child keeps its or
 	].join("\n\n");
 	const input = toClaudeInput(messages);
 	assert.deepEqual(input.tools, []);
-	assert.deepEqual(input.userContent, [{ type: "text", text: expected }]);
+	assert.equal(getReplayText(input), expected);
 });
 
 test("thinking blocks are omitted from replay", () => {
@@ -260,7 +300,7 @@ test("thinking blocks are omitted from replay", () => {
 		]),
 		user("bye"),
 	];
-	assert.deepEqual(toClaudeInput(messages).userContent, [{ type: "text", text: "[user]\nhi\n\n[assistant]\nHello.\n\n[user]\nbye" }]);
+	assert.equal(getReplayText(toClaudeInput(messages)), "[user]\nhi\n\n[assistant]\nHello.\n\n[user]\nbye");
 });
 
 test('toStreamJsonLine emits {"type":"user","message":{"role":"user","content":[...]}}', () => {

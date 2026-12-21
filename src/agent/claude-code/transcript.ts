@@ -88,25 +88,40 @@ function getReplayParts(message: Message, messageIndex: number, names: ReadonlyM
 	}
 }
 
-function toContentBlocks(parts: ReplayPart[]): ClaudeContentBlock[] {
+/**
+ * Close a text block wherever a replay can end: after a user message or a run of tool results.
+ * Prompt caching only matches whole blocks, so text appended to an already sent block would make
+ * the provider process the entire history again. Closed blocks never change as history grows.
+ */
+function endsReplay(conversation: Message[], index: number): boolean {
+	const role = conversation[index]?.role;
+	return role === "user" || (role === "toolResult" && conversation[index + 1]?.role !== "toolResult");
+}
+
+function toContentBlocks(segments: ReplayPart[][]): ClaudeContentBlock[] {
 	const blocks: ClaudeContentBlock[] = [];
 	let pendingText: string[] = [];
 
 	const flushText = () => {
-		if (pendingText.length > 0) blocks.push({ type: "text", text: pendingText.join("\n\n") });
+		if (pendingText.length > 0) {
+			// The separator leads the later block: the earlier one was already sent without it.
+			const separator = blocks.at(-1)?.type === "text" ? "\n\n" : "";
+			blocks.push({ type: "text", text: separator + pendingText.join("\n\n") });
+		}
 		pendingText = [];
 	};
 
-	for (const part of parts) {
-		if (typeof part === "string") {
-			pendingText.push(part);
-		} else {
-			flushText();
-			blocks.push(toImageBlock(part));
+	for (const parts of segments) {
+		for (const part of parts) {
+			if (typeof part === "string") {
+				pendingText.push(part);
+			} else {
+				flushText();
+				blocks.push(toImageBlock(part));
+			}
 		}
+		flushText();
 	}
-
-	flushText();
 
 	return blocks;
 }
@@ -122,7 +137,12 @@ function toUserContent(conversation: Message[], tools: Tool[]): ClaudeContentBlo
 	if (conversation.length === 1 && first?.role === "user") return toUnlabelledBlocks(first.content);
 
 	const names = getReplayToolNames(conversation, tools);
-	return toContentBlocks(conversation.flatMap((message, index) => getReplayParts(message, index, names)));
+	const segments: ReplayPart[][] = [[]];
+	for (const [index, message] of conversation.entries()) {
+		segments.at(-1)!.push(...getReplayParts(message, index, names));
+		if (endsReplay(conversation, index)) segments.push([]);
+	}
+	return toContentBlocks(segments);
 }
 
 export function toClaudeInput(messages: Message[]): ClaudeInput {
