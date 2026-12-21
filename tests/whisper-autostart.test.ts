@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, it } from "node:test";
-import { CONTAINER, dockerBinary, ensureWhisper, whisperTarget } from "../electron/whisper-autostart.cjs";
+import { CONTAINER, dockerBinary, ensureWhisper, whisperLifecycle, whisperTarget } from "../electron/whisper-autostart.cjs";
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "lh-whisper-autostart-"));
 after(() => { fs.rmSync(TMP, { recursive: true, force: true }); });
@@ -78,6 +78,61 @@ describe("ensureWhisper", () => {
 		assert.equal(await ensureWhisper(base({ exec: scripted({}).exec, fetchImpl: down, log: (l: string) => lines.push(l) })), "no-docker");
 		assert.equal(await ensureWhisper(base({ exec: scripted({ "info --format": true }).exec, fetchImpl: down, log: (l: string) => lines.push(l) })), "no-container");
 		assert.match(lines.at(-1)!, /docker compose up -d/);
+	});
+});
+
+describe("whisperLifecycle", () => {
+	const setup = (up: boolean, exec: (args: string[]) => Promise<boolean>) => {
+		const detached: string[][] = [];
+		const life = whisperLifecycle({
+			...files("whisper", "http://localhost:8000"), env: {}, log: () => {}, docker: "docker",
+			fetchImpl: async () => { if (up) return new Response(""); throw new TypeError("fetch failed"); },
+			exec: async (_bin: string, args: string[]) => ({ ok: await exec(args), out: "" }),
+			detach: (_bin: string, args: string[]) => { detached.push(args); },
+		});
+		return { life, detached };
+	};
+
+	it("stops, once, a container this run started", async () => {
+		const { life, detached } = setup(false, async () => true);
+		assert.equal(await life.start(), "started");
+		life.stop();
+		life.stop();
+		assert.deepEqual(detached, [["stop", CONTAINER]]);
+	});
+
+	it("leaves alone a container that was already up, or that failed to start", async () => {
+		for (const { life, detached } of [setup(true, async () => true), setup(false, async (args) => args[0] === "info")]) {
+			await life.start();
+			life.stop();
+			assert.deepEqual(detached, []);
+		}
+	});
+
+	it("quitting while Docker is still booting never starts the container", async () => {
+		let booted!: (ok: boolean) => void;
+		const seen: string[] = [];
+		const { life, detached } = setup(false, (args) => {
+			seen.push(args[0]!);
+			return new Promise((resolve) => { booted = resolve; });
+		});
+		const starting = life.start();
+		while (!seen.length) await new Promise((r) => setImmediate(r));
+		life.stop();
+		booted(true);
+		assert.equal(await starting, "cancelled");
+		assert.deepEqual([seen, detached], [["info"], []]);
+	});
+
+	it("quitting while the container is starting still stops it", async () => {
+		let started!: (ok: boolean) => void;
+		const { life, detached } = setup(false, (args) => args[0] === "start" ? new Promise((resolve) => { started = resolve; }) : Promise.resolve(true));
+		const starting = life.start();
+		while (!started) await new Promise((r) => setImmediate(r));
+		life.stop();
+		started(true);
+		await starting;
+		assert.deepEqual(detached, [["stop", CONTAINER]]);
 	});
 });
 

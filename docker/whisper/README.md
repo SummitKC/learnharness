@@ -57,7 +57,11 @@ When the dictation engine is **Whisper (local)** and `WHISPER_URL` points at thi
 
 This runs in the background and never delays the app opening. The result is written to `logs/main.log` in the app's user-data folder (on Windows, `%APPDATA%\LearnHarness\logs\main.log`); search for `whisper:`.
 
-The app doesn't ship the compose file, so you still need to run `docker compose up -d` here **once** to create the container. After that, opening the app is enough. The container keeps running when you quit the app, so the next open is instant. Stop it with `docker stop learnharness-whisper` if you want the GPU memory back.
+The app doesn't ship the compose file, so you still need to run `docker compose up -d` here **once** to create the container. After that, opening the app is enough. 
+
+Quitting the app stops the container again if the app started it, which frees its RAM and GPU memory. A container that was already running when the app opened is left alone; stop that one with `docker stop learnharness-whisper`. Docker Desktop itself keeps running.
+
+To see what is using memory, look for `memory:` in the same log. The app writes one line a minute; `wsl` is the Linux VM that Docker runs in.
 
 ## Choosing a model
 

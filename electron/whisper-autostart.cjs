@@ -14,11 +14,12 @@
  * file is not shipped inside the app, so that first `up` stays a one-time
  * manual step (it also owns the model-cache volume).
  *
- * The container is left running on quit: speaches loads models lazily and
- * its restart policy is unless-stopped, so a later open is instant.
+ * On quit the app stops the container again, but only if this run started it
+ * (whisperLifecycle): one that was already up is the user's to manage. Docker
+ * Desktop itself is left running, since other containers may need it.
  */
 const fs = require("node:fs");
-const { execFile } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 
 const CONTAINER = "learnharness-whisper";
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
@@ -82,16 +83,17 @@ async function answering(base, fetchImpl = fetch) {
 
 /**
  * Returns the outcome (for logs/tests): "skipped" | "running" | "started" |
- * "no-docker" | "no-container".
+ * "no-docker" | "no-container" | "cancelled" (beforeStart said no).
  * @param {{
  *   settingsFile: string, authFile: string, log: (line: string) => void,
  *   env?: Record<string, string | undefined>,
  *   exec?: (bin: string, args: string[], timeoutMs: number) => Promise<{ ok: boolean, out: string }>,
  *   fetchImpl?: typeof fetch, docker?: string,
+ *   beforeStart?: () => boolean,
  * }} opts
- * @returns {Promise<"skipped" | "running" | "started" | "no-docker" | "no-container">}
+ * @returns {Promise<"skipped" | "running" | "started" | "no-docker" | "no-container" | "cancelled">}
  */
-async function ensureWhisper({ settingsFile, authFile, log, env, exec = run, fetchImpl, docker = dockerBinary() }) {
+async function ensureWhisper({ settingsFile, authFile, log, env, exec = run, fetchImpl, docker = dockerBinary(), beforeStart = () => true }) {
 	const base = whisperTarget({ settingsFile, authFile, env });
 	if (!base) return "skipped";
 	if (await answering(base, fetchImpl)) {
@@ -106,6 +108,7 @@ async function ensureWhisper({ settingsFile, authFile, log, env, exec = run, fet
 			return "no-docker";
 		}
 	}
+	if (!beforeStart()) return "cancelled";
 	const started = await exec(docker, ["start", CONTAINER], 60_000);
 	if (!started.ok) {
 		log(`whisper: \`docker start ${CONTAINER}\` failed (${started.out.slice(0, 200)}) — run \`docker compose up -d\` once in docker/whisper/`);
@@ -115,4 +118,38 @@ async function ensureWhisper({ settingsFile, authFile, log, env, exec = run, fet
 	return "started";
 }
 
-module.exports = { ensureWhisper, whisperTarget, dockerBinary, CONTAINER };
+/** Outlives the app: quitting never waits on Docker.
+ *  @param {string} bin
+ *  @param {string[]} args */
+function runDetached(bin, args) {
+	const child = spawn(bin, args, { detached: true, stdio: "ignore", windowsHide: true });
+	child.on("error", () => {}); // Docker gone: nothing left to stop
+	child.unref();
+}
+
+/**
+ * One app run's hold on the container. start() is ensureWhisper; stop() is
+ * for quit, and stops only a container this run started (or is starting).
+ * @param {Parameters<typeof ensureWhisper>[0] & { detach?: (bin: string, args: string[]) => void }} opts
+ */
+function whisperLifecycle({ detach = runDetached, ...opts }) {
+	const docker = opts.docker ?? dockerBinary();
+	let ours = false;
+	let quitting = false;
+	return {
+		async start() {
+			const outcome = await ensureWhisper({ ...opts, docker, beforeStart: () => (ours = !quitting) });
+			if (outcome !== "started") ours = false;
+			return outcome;
+		},
+		stop() {
+			quitting = true;
+			if (!ours) return;
+			ours = false;
+			opts.log(`whisper: stopping ${CONTAINER}`);
+			detach(docker, ["stop", CONTAINER]);
+		},
+	};
+}
+
+module.exports = { ensureWhisper, whisperLifecycle, whisperTarget, dockerBinary, CONTAINER };

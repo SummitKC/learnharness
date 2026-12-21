@@ -725,11 +725,14 @@ async function main() {
 
 	// Local Whisper (dictation engine = whisper): start the Docker container
 	// in the background — never awaited, never blocks boot (log lines only).
-	require("./whisper-autostart.cjs").ensureWhisper({
+	// Quitting stops it again if this run started it.
+	const whisper = require("./whisper-autostart.cjs").whisperLifecycle({
 		settingsFile: path.join(DATA_DIR(), "settings.json"),
 		authFile: AUTH_FILE(),
 		log,
-	}).catch((e) => log(`whisper: autostart error ${e?.message ?? e}`));
+	});
+	app.on("will-quit", () => whisper.stop());
+	whisper.start().catch((e) => log(`whisper: autostart error ${e?.message ?? e}`));
 
 	// Dev mode: point at a running `next dev` server (LH_DEV_URL) — no
 	// spawn, no packaging, full HMR. The rest of this shell still applies
@@ -885,6 +888,9 @@ async function main() {
 		ipcMain.handle("lh:startup-message:dismiss", (event, id) => !!messages && fromFirstWindow(event) && messages.dismiss(id));
 	});
 	log(`window open: ${url}`);
+	app.on("will-quit", require("./memory-log.cjs").startMemoryLog({
+		getMetrics: () => app.getAppMetrics(), serverPid: () => serverProcess?.pid, log,
+	}));
 	// Startup + 24h checks stay main-owned and read the current preference.
 	// No renderer subscription is required; late loads retrieve the snapshot.
 	if (autoUpdater) {
